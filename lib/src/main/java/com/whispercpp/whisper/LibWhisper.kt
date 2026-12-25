@@ -20,22 +20,49 @@ class WhisperContext private constructor(private var ptr: Long) {
         Executors.newSingleThreadExecutor().asCoroutineDispatcher()
     )
 
-    suspend fun transcribeData(data: FloatArray, dataTime: Long): String = withContext(scope.coroutineContext) {
+    /**
+     * Runs a batch transcription of [data] (16 kHz mono PCM floats in -1..1).
+     *
+     * @param language language code such as "ru", "en" or "auto" for auto-detection.
+     * @param initialPrompt optional decoder hint (e.g. a list of domain terms / anglicisms).
+     * @param numThreads number of CPU threads; defaults to the high-performance core count.
+     */
+    suspend fun transcribeData(
+        data: FloatArray,
+        dataTime: Long,
+        language: String = "auto",
+        initialPrompt: String? = null,
+        numThreads: Int = WhisperCpuConfig.preferredThreadCount,
+    ): String = withContext(scope.coroutineContext) {
         require(ptr != 0L)
-        val numThreads = WhisperCpuConfig.preferredThreadCount
-        Log.d(LOG_TAG, "Selecting $numThreads threads")
+        val threads = numThreads.coerceAtLeast(1)
+        Log.d(LOG_TAG, "Selecting $threads threads, language=${language.ifBlank { "auto" }}")
 
         val audioCtx =
             // 1500 // setting it lower than this increases speed at the potential cost of accuracy
             min(((((dataTime.toFloat() / 1000f) / 30f) * 1500f) + 512f).toInt(), 1500)
 
-        WhisperLib.fullTranscribe(ptr, numThreads, data, audioCtx)
+        WhisperLib.fullTranscribe(
+            ptr,
+            threads,
+            data,
+            audioCtx,
+            language.ifBlank { "auto" },
+            initialPrompt?.takeIf { it.isNotBlank() },
+        )
         val textCount = WhisperLib.getTextSegmentCount(ptr)
         return@withContext buildString {
             for (i in 0 until textCount) {
                 append(WhisperLib.getTextSegment(ptr, i))
             }
         }
+    }
+
+    /**
+     * Language detected/used by the last [transcribeData] call (e.g. "ru"), or an empty string.
+     */
+    suspend fun getTranscribedLanguage(): String = withContext(scope.coroutineContext) {
+        if (ptr == 0L) "" else WhisperLib.getTranscribedLanguage(ptr)
     }
 
     suspend fun benchMemory(nthreads: Int): String = withContext(scope.coroutineContext) {
@@ -131,7 +158,15 @@ private class WhisperLib {
         external fun initContextFromAsset(assetManager: AssetManager, assetPath: String): Long
         external fun initContext(modelPath: String): Long
         external fun freeContext(contextPtr: Long)
-        external fun fullTranscribe(contextPtr: Long, numThreads: Int, audioData: FloatArray, audioCtx: Int)
+        external fun fullTranscribe(
+            contextPtr: Long,
+            numThreads: Int,
+            audioData: FloatArray,
+            audioCtx: Int,
+            language: String,
+            initialPrompt: String?,
+        )
+        external fun getTranscribedLanguage(contextPtr: Long): String
         external fun getTextSegmentCount(contextPtr: Long): Int
         external fun getTextSegment(contextPtr: Long, index: Int): String
         external fun getSystemInfo(): String

@@ -7,6 +7,8 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
@@ -31,6 +33,8 @@ import dev.soupslurpr.transcribro.ui.reusablecomposables.ScreenLazyColumn
 
 @Composable
 fun SettingsStartScreen(
+    onClickModels: () -> Unit,
+    onClickRecognizerSettings: () -> Unit,
     onClickLicense: () -> Unit,
     onClickPrivacyPolicy: () -> Unit,
     onClickCredits: () -> Unit,
@@ -125,6 +129,27 @@ fun SettingsStartScreen(
                         it
                     )
                 }
+            )
+        }
+        item {
+            SettingsCategory(
+                stringResource(R.string.speech_recognition_setting_category)
+            )
+        }
+        item {
+            SettingsIconItem(
+                name = stringResource(id = R.string.models_setting_name),
+                description = stringResource(id = R.string.models_setting_description),
+                icon = Icons.Filled.Memory,
+                onClick = onClickModels
+            )
+        }
+        item {
+            SettingsIconItem(
+                name = stringResource(id = R.string.recognition_service_settings_name),
+                description = stringResource(id = R.string.recognition_service_settings_description),
+                icon = Icons.Filled.Tune,
+                onClick = onClickRecognizerSettings
             )
         }
         item {

@@ -1,46 +1,91 @@
 package dev.soupslurpr.transcribro.recognitionservice.whisper
 
-import androidx.compose.runtime.MutableState
-import androidx.compose.runtime.mutableStateOf
 import com.whispercpp.whisper.WhisperContext
+import com.whispercpp.whisper.WhisperCpuConfig
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
+/**
+ * Owns the currently loaded Whisper context. The model file is read from app storage
+ * (`filesDir/models/*.bin` or the app's external files dir) and reloaded when the
+ * active model changes, so switching models does not require a new APK.
+ */
 class WhisperRepository(
     private val whisperLocalDataSource: WhisperLocalDataSource
 ) {
+    private val mutex = Mutex()
+    private var whisperContext: WhisperContext? = null
+    private var loadedModelPath: String? = null
 
-    private var whisperContext: MutableState<WhisperContext?> =
-        mutableStateOf(null)
+    /** Path of the model currently loaded in memory, or null. */
+    val currentModelPath: String?
+        get() = loadedModelPath
 
-    private suspend fun loadWhisperContextIfNull() {
-        if (whisperContext.value == null) {
-            whisperContext.value = whisperLocalDataSource.getWhisperContext()
+    /**
+     * Loads [modelPath] if it is not loaded yet (or a different model is loaded).
+     * Safe to call concurrently with transcription; serialised by [mutex].
+     */
+    suspend fun ensureLoaded(modelPath: String) {
+        mutex.withLock {
+            if (whisperContext != null && loadedModelPath == modelPath) return
+            val previous = whisperContext
+            whisperContext = null
+            loadedModelPath = null
+            if (previous != null) {
+                runCatching { previous.release() }
+            }
+            whisperContext = whisperLocalDataSource.getWhisperContext(modelPath)
+            loadedModelPath = modelPath
         }
     }
 
-    suspend fun transcribeAudio(data: ShortArray): String {
-        loadWhisperContextIfNull()
-        // assume we only have one channel
+    /**
+     * Transcribes 16 kHz mono 16-bit PCM audio.
+     */
+    suspend fun transcribeAudio(
+        data: ShortArray,
+        modelPath: String,
+        language: String,
+        initialPrompt: String? = null,
+        threads: Int = WhisperCpuConfig.preferredThreadCount,
+    ): String {
+        ensureLoaded(modelPath)
+
+        // Assume we only have one channel.
         var buffer = FloatArray(data.size) { index ->
             (data[index] / 32767.0f).coerceIn(-1f..1f)
         }
 
-        if (data.size < 32000) {
-            val newBuffer = FloatArray(32000)
-
+        // Whisper needs at least ~1 second of audio; pad short clips with silence.
+        if (data.size < MIN_SAMPLES) {
+            val newBuffer = FloatArray(MIN_SAMPLES)
             for ((i, value) in buffer.withIndex()) {
                 newBuffer[i] = value
             }
-
-            newBuffer.fill(0f, data.size, newBuffer.size)
-
             buffer = newBuffer
         }
 
-        val transcript = whisperContext.value?.transcribeData(buffer, ((data.size / 16000f) * 1000f).toLong()) ?: ""
-        return transcript.removeSuffix(" .") // remove hallucination
+        val dataTimeMs = ((data.size / SAMPLE_RATE.toFloat()) * 1000f).toLong()
+        val transcript = whisperContext?.transcribeData(
+            data = buffer,
+            dataTime = dataTimeMs,
+            language = language,
+            initialPrompt = initialPrompt,
+            numThreads = threads,
+        ) ?: ""
+        return TranscriptPostProcessor.cleanSegment(transcript)
     }
 
     suspend fun release() {
-        whisperContext.value?.release()
+        mutex.withLock {
+            whisperContext?.release()
+            whisperContext = null
+            loadedModelPath = null
+        }
+    }
+
+    companion object {
+        private const val SAMPLE_RATE = 16000
+        private const val MIN_SAMPLES = SAMPLE_RATE
     }
 }

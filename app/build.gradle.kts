@@ -14,8 +14,8 @@ android {
         applicationId = "dev.soupslurpr.transcribro"
         minSdk = 29
         targetSdk = 36
-        versionCode = 7
-        versionName = versionCode.toString()
+        versionCode = 8
+        versionName = "8-whisper"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -23,7 +23,22 @@ android {
         }
 
         ndk {
-            abiFilters.addAll(setOf("arm64-v8a", "x86_64"))
+            // ASUS Zenfone 10 (Snapdragon 8 Gen 2) is arm64-v8a only; x86_64 is not needed.
+            abiFilters.addAll(setOf("arm64-v8a"))
+        }
+    }
+
+    signingConfigs {
+        // Optional release keystore for CI: decode secrets.RELEASE_KEYSTORE_BASE64 into a
+        // file and pass its path + passwords via RELEASE_* environment variables.
+        val keystorePath: String? = System.getenv("RELEASE_KEYSTORE_PATH")
+        if (!keystorePath.isNullOrBlank() && file(keystorePath).exists()) {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("RELEASE_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("RELEASE_KEY_ALIAS")
+                keyPassword = System.getenv("RELEASE_KEY_PASSWORD")
+            }
         }
     }
 
@@ -55,6 +70,10 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            // Sideload builds: sign with a private release keystore when provided,
+            // otherwise with the debug keystore so the APK is directly installable.
+            signingConfig = signingConfigs.findByName("release")
+                ?: signingConfigs.getByName("debug")
         }
         getByName("debug") {
             applicationIdSuffix = ".debug"
@@ -98,4 +117,10 @@ dependencies {
     implementation("androidx.datastore:datastore-preferences:1.1.7")
     implementation("com.google.accompanist:accompanist-permissions:0.37.3")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
+
+    testImplementation("junit:junit:4.13.2")
+
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test:core:1.6.1")
 }

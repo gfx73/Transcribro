@@ -3,6 +3,11 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Downloads of Whisper models from Hugging Face (only when the user taps Download). -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Recognition runs as a bound RecognitionService with foregroundServiceType="microphone". -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
 
     <queries>
         <intent>
@@ -29,7 +34,7 @@
             android:name=".recognitionservice.MainRecognitionService"
             android:exported="true"
             android:foregroundServiceType="microphone"
-            android:label="Transcribro Speech Recognition Service"
+            android:label="@string/recognition_service_label"
             android:permission="android.permission.RECORD_AUDIO">
             <intent-filter>
                 <action android:name="android.speech.RecognitionService" />

@@ -6,490 +6,541 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.os.Build
 import android.os.Bundle
-import android.os.RemoteException
+import android.os.SystemClock
 import android.speech.RecognitionService
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
+import android.util.Log
 import com.whispercpp.whisper.WhisperContext
+import dev.soupslurpr.transcribro.models.WhisperModelStore
 import dev.soupslurpr.transcribro.recognitionservice.silerovad.SileroVadApi
 import dev.soupslurpr.transcribro.recognitionservice.silerovad.SileroVadDetector
 import dev.soupslurpr.transcribro.recognitionservice.silerovad.SileroVadLocalDataSource
 import dev.soupslurpr.transcribro.recognitionservice.silerovad.SileroVadRepository
+import dev.soupslurpr.transcribro.recognitionservice.whisper.TranscriptPostProcessor
 import dev.soupslurpr.transcribro.recognitionservice.whisper.WhisperApi
 import dev.soupslurpr.transcribro.recognitionservice.whisper.WhisperLocalDataSource
 import dev.soupslurpr.transcribro.recognitionservice.whisper.WhisperRepository
+import dev.soupslurpr.transcribro.settings.RecognizerSettings
+import dev.soupslurpr.transcribro.settings.RecognizerSettingsStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
-import java.lang.System.currentTimeMillis
 import java.util.concurrent.atomic.AtomicBoolean
 
-private data class Transcription(
-    val audioData: MutableList<Short> = mutableListOf(),
-    var start: Double?,
-    var end: Double?,
-    var text: String?,
-)
-
+/**
+ * Whisper-backed [RecognitionService] for Android's "Speech recognition / Voice input"
+ * system setting.
+ *
+ * Batch recognition: VAD splits speech into segments which are transcribed one by one
+ * (partial results = accumulated text of finished segments), and the final result is
+ * delivered on `onStopListening` or (when enabled) after [EXTRA_AUTO_STOP_SILENCE_MS]
+ * of silence.
+ */
 class MainRecognitionService : RecognitionService() {
     companion object {
+        /** Same extra as upstream Transcribro: forces auto-stop on/off for this request. */
         const val EXTRA_AUTO_STOP = "dev.soupslurpr.transcribro.EXTRA_AUTO_STOP"
+
+        /** Optional per-request override of the silence duration used for auto-stop (ms). */
+        const val EXTRA_AUTO_STOP_SILENCE_MS = "dev.soupslurpr.transcribro.EXTRA_AUTO_STOP_SILENCE_MS"
+
+        private const val TAG = "TranscribroRecognition"
+        private const val SAMPLE_RATE = 16000
+        private const val SPEECH_START_PAD_SAMPLES = (SAMPLE_RATE * 1500L) / 1000L
+        private const val VAD_ASSET_PATH = "models/silero_vad/silero_vad.with_runtime_opt.ort"
+        private const val VAD_START_THRESHOLD = 0.6f
+        private const val VAD_END_THRESHOLD = 0.45f
     }
 
-    private val recordAndTranscribeScope = CoroutineScope(Dispatchers.IO)
-
-    private val transcribeScope = CoroutineScope(Dispatchers.IO)
-
-    private val isRecording = AtomicBoolean(true)
-
-    private var recordAndTranscribeJob: Job? = null
-
-//    private var loadedModel: WhichModel? = null
-
-    private var isSpeaking by mutableStateOf(false)
-
-    private var stopListening by mutableStateOf(false)
-
-    private val transcribeJobs = mutableListOf<Job>()
-
-    private val whisperRepository: WhisperRepository =
-        WhisperRepository(
-            WhisperLocalDataSource(
-                whisperApi =
-                object : WhisperApi {
-                    override fun getWhisperContext(): WhisperContext {
-                        return WhisperContext.createContextFromAsset(
-                            application.assets,
-                            "models/whisper/ggml-model-whisper-tiny.en-q8_0.bin"
-                        )
-                    }
-                },
-                ioDispatcher = Dispatchers.IO,
-            )
-        )
-
-    private val sileroVadRepository = SileroVadRepository(
-        SileroVadLocalDataSource(
-            object : SileroVadApi {
-                override fun getSileroVadDetector(): SileroVadDetector {
-                    val SAMPLE_RATE = 16000
-                    val START_THRESHOLD = 0.6f
-                    val END_THRESHOLD = 0.45f
-                    val MIN_SILENCE_DURATION_MS = 3000
-                    val SPEECH_PAD_MS = 0
-
-                    val model =
-                        this@MainRecognitionService.assets.open("models/silero_vad/silero_vad.with_runtime_opt.ort")
-
-                    val modelBytes = model.readBytes()
-
-                    model.close()
-
-                    return SileroVadDetector(
-                        modelBytes,
-                        START_THRESHOLD,
-                        END_THRESHOLD,
-                        SAMPLE_RATE,
-                        MIN_SILENCE_DURATION_MS,
-                        SPEECH_PAD_MS
-                    )
-                }
+    private val whisperRepository: WhisperRepository = WhisperRepository(
+        WhisperLocalDataSource(
+            whisperApi = object : WhisperApi {
+                override fun getWhisperContext(modelPath: String): WhisperContext =
+                    WhisperContext.createContextFromFile(modelPath)
             },
-            Dispatchers.IO
+            ioDispatcher = Dispatchers.IO,
         )
     )
 
+    private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val sessionLock = Any()
+    private var activeSession: RecognitionSession? = null
+
     override fun onStartListening(recognizerIntent: Intent?, listener: Callback?) {
-        val autoStopRecognition = recognizerIntent?.extras?.getBoolean(EXTRA_AUTO_STOP) ?: true
-        val isPartialResults = recognizerIntent?.extras?.getBoolean(RecognizerIntent.EXTRA_PARTIAL_RESULTS)
-        val speechStartPadMs = 24000
+        val settings = RecognizerSettingsStore(this).load()
+        val extras = recognizerIntent?.extras
 
-        if (recordAndTranscribeJob?.isActive == true) {
-            listener?.error(SpeechRecognizer.ERROR_RECOGNIZER_BUSY)
-        }
-
-        val attributionContext = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            this.createContext(
-                ContextParams.Builder()
-                    .setNextAttributionSource(listener?.callingAttributionSource)
-                    .build()
-            )
+        // Per-request extras win over app settings when explicitly present.
+        val autoStop = if (extras != null && extras.containsKey(EXTRA_AUTO_STOP)) {
+            extras.getBoolean(EXTRA_AUTO_STOP)
         } else {
-            null
+            settings.autoStop
         }
+        val requestedSilenceMs = extras?.getInt(EXTRA_AUTO_STOP_SILENCE_MS, 0)?.takeIf { it > 0 }
+            ?: settings.autoStopSilenceMs
+        val silenceMs = RecognizerSettings.clampSilenceMs(requestedSilenceMs)
+        val partialResults = extras?.getBoolean(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false) ?: false
 
-        val sampleRate = 16000
-        val encoding = AudioFormat.ENCODING_PCM_16BIT
-        val bufferSize = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, encoding)
+        // NOTE: RecognizerIntent.EXTRA_LANGUAGE is deliberately ignored. Apps such as
+        // Orchestrator may send "en-US" even when the user dictates in Russian; the
+        // language is configured in the app (default "ru", "auto" available).
 
-        val audioFormat = AudioFormat.Builder()
-            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-            .setSampleRate(sampleRate)
-            .setEncoding(encoding)
-            .build()
-
-        val audioRecord = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && attributionContext != null) {
-            try {
-                AudioRecord.Builder()
-                    .setContext(attributionContext)
-                    .setAudioFormat(audioFormat)
-                    .build()
-            } catch (e: SecurityException) {
-                throw SecurityException(e)
+        val session = RecognitionSession(
+            listener = listener,
+            settings = settings,
+            autoStop = autoStop,
+            silenceMs = silenceMs,
+            partialResultsEnabled = partialResults,
+        )
+        synchronized(sessionLock) {
+            if (activeSession != null) {
+                safeListener { listener?.error(SpeechRecognizer.ERROR_RECOGNIZER_BUSY) }
+                return
             }
-        } else {
-            try {
-                AudioRecord.Builder()
-                    .setAudioFormat(audioFormat)
-                    .build()
-            } catch (e: SecurityException) {
-                throw SecurityException(e)
-            }
+            activeSession = session
         }
-
-
-//        val model = when (recognizerIntent?.extras?.getString(RecognizerIntent.EXTRA_LANGUAGE_MODEL)) {
-//            "TINY_EN_Q8_0" -> WhichModel.TINY_EN_Q8_0
-//            "TINY_EN_Q4_0" -> WhichModel.TINY_EN_Q4_0
-//            "BASE_Q8_0" -> WhichModel.BASE_Q8_0
-//            "BASE_Q4_0" -> WhichModel.BASE_Q4_0
-//
-//            // These k-quants are currently very slow and inaccurate
-//            "BASE_Q4K" -> WhichModel.BASE_Q4K
-//            "BASE_Q2K" -> WhichModel.BASE_Q2K
-//            else -> WhichModel.TINY_EN_Q4_0
-//        }
-//
-//        val isMultilingual = when (model) {
-//            WhichModel.TINY_EN_Q8_0 -> false
-//            WhichModel.TINY_EN_Q4_0 -> false
-//            WhichModel.BASE_Q8_0 -> true
-//            WhichModel.BASE_Q4_0 -> true
-//            WhichModel.BASE_Q4K -> true
-//            WhichModel.BASE_Q2K -> true
-//        }
-//
-//        println(model)
-//
-//        if (!isWhisperLoaded() || loadedModel != model) {
-//            val modelResId = when (model) {
-//                WhichModel.TINY_EN_Q8_0 -> R.raw.whisper_tiny_en_q8_0_model
-//                WhichModel.TINY_EN_Q4_0 -> R.raw.whisper_tiny_en_q4_0_model
-//                WhichModel.BASE_Q8_0 -> R.raw.whisper_base_q8_0_model
-//                WhichModel.BASE_Q4_0 -> R.raw.whisper_base_q4_0_model
-//                WhichModel.BASE_Q4K -> R.raw.whisper_base_q2k_model
-//                WhichModel.BASE_Q2K -> R.raw.whisper_base_q2k_model
-//            }
-//            val configResId = when (model) {
-//                WhichModel.TINY_EN_Q8_0 -> R.raw.whisper_tiny_en_config
-//                WhichModel.TINY_EN_Q4_0 -> R.raw.whisper_tiny_en_config
-//                WhichModel.BASE_Q8_0 -> R.raw.whisper_base_config
-//                WhichModel.BASE_Q4_0 -> R.raw.whisper_base_config
-//                WhichModel.BASE_Q4K -> R.raw.whisper_base_config
-//                WhichModel.BASE_Q2K -> R.raw.whisper_base_config
-//            }
-//            val tokenizerResId = when (model) {
-//                WhichModel.TINY_EN_Q8_0 -> R.raw.whisper_tiny_en_tokenizer
-//                WhichModel.TINY_EN_Q4_0 -> R.raw.whisper_tiny_en_tokenizer
-//                WhichModel.BASE_Q8_0 -> R.raw.whisper_base_tokenizer
-//                WhichModel.BASE_Q4_0 -> R.raw.whisper_base_tokenizer
-//                WhichModel.BASE_Q4K -> R.raw.whisper_base_tokenizer
-//                WhichModel.BASE_Q2K -> R.raw.whisper_base_tokenizer
-//            }
-//
-//            println(recognizerIntent?.extras?.getString(RecognizerIntent.EXTRA_LANGUAGE_MODEL))
-//
-//            val modelFileDescriptor = resources.openRawResourceFd(modelResId)
-//            val configFileDescriptor = resources.openRawResourceFd(configResId)
-//            val tokenizerFileDescriptor = resources.openRawResourceFd(tokenizerResId)
-//
-//            loadWhisper(
-//                modelFileDescriptor.parcelFileDescriptor.detachFd(),
-//                modelFileDescriptor.startOffset.toULong(),
-//                modelFileDescriptor.length.toULong(),
-//
-//                configFileDescriptor.parcelFileDescriptor.detachFd(),
-//                configFileDescriptor.startOffset.toULong(),
-//                configFileDescriptor.length.toULong(),
-//
-//                tokenizerFileDescriptor.parcelFileDescriptor.detachFd(),
-//                tokenizerFileDescriptor.startOffset.toULong(),
-//                tokenizerFileDescriptor.length.toULong(),
-//            )
-//
-//            modelFileDescriptor.close()
-//            configFileDescriptor.close()
-//            tokenizerFileDescriptor.close()
-//
-//            loadedModel = model
-//
-//            println("loaded model")
-//        }
-
-
-        var totalTranscriptionTime = 0L
-
-        recordAndTranscribeJob = recordAndTranscribeScope.launch recordAndTranscribe@{
-            audioRecord.startRecording()
-            isRecording.set(true)
-            isSpeaking = false
-            stopListening = false
-
-            val audioRmsScope = CoroutineScope(Dispatchers.IO)
-            transcribeJobs.clear()
-            val transcriptions = mutableMapOf<Int, Transcription>()
-            var transcriptionIndex by mutableIntStateOf(0)
-
-            listener?.readyForSpeech(Bundle())
-
-            while (isRecording.get() && isActive) {
-                val buffer = ShortArray(bufferSize)
-
-                val numberOfShorts = audioRecord.read(buffer, 0, bufferSize)
-
-                for (i in 0 until numberOfShorts) {
-                    if (transcriptions[transcriptionIndex] == null) {
-                        transcriptions[transcriptionIndex] = Transcription(start = null, end = null, text = null)
-                    }
-                    transcriptions[transcriptionIndex]!!.audioData.add(buffer[i])
-                }
-
-                if (!isActive) {
-                    audioRecord.stop()
-                    audioRecord.release()
-                    return@recordAndTranscribe
-                }
-
-                audioRmsScope.launch vadAndTranscribe@{
-                    if (stopListening) {
-                        isRecording.set(false)
-                        listener?.endOfSpeech()
-
-                        if ((transcriptionIndex != 0) && !autoStopRecognition && !isSpeaking) {
-                            // break if we already transcribed once or more,
-                            // is not auto stop recognition, and not speaking
-                            // because we just want to stop then with the already transcribed parts.
-                            // if there were no transcriptions then we assume VAD didn't work,
-                            // so we transcribe everything all at once.
-                            // if there were transcriptions, then VAD was working.
-                            // in that case, we can break as if it was working at first it was
-                            // probably working afterward, so processing the audio could
-                            // be detrimental.
-                            return@vadAndTranscribe
-                        }
-
-                        val transcription = transcriptions[transcriptionIndex]!!
-
-                        if ((transcriptionIndex == 0) && !isSpeaking) {
-                            transcription.start = 0.toDouble()
-                        }
-
-                        transcriptions[transcriptionIndex]!!.end =
-                            (transcriptions[transcriptionIndex]!!.audioData.size - 1).toDouble()
-
-                        val transcribeJob = transcribeScope.launch {
-                            val timeBeforeTranscription = currentTimeMillis()
-
-                            val transcriptionText =
-                                whisperRepository.transcribeAudio(
-                                    transcription.audioData.slice(
-                                        ((transcription.start!!.toInt() - speechStartPadMs).coerceAtLeast(
-                                            0
-                                        ))..((transcription.end!!.toInt()).coerceAtMost(transcription.audioData.size - 1))
-                                    )
-                                        .toShortArray(),
-                                )
-
-                            transcription.text = transcriptionText
-
-                            totalTranscriptionTime += currentTimeMillis() - timeBeforeTranscription
-
-                            for (job in transcribeJobs.iterator().withIndex()) {
-                                if (job.index < transcriptionIndex - 1) {
-                                    job.value.join()
-                                }
-                            }
-
-                            transcription.audioData.clear()
-
-                            if (isPartialResults == true) {
-                                val bundle = Bundle().apply {
-                                    putStringArrayList(
-                                        SpeechRecognizer.RESULTS_RECOGNITION,
-                                        arrayListOf(
-                                            transcription.text!!
-                                        )
-                                    )
-                                }
-
-                                if (!isActive) {
-                                    return@launch
-                                }
-
-                                listener?.partialResults(bundle)
-                            }
-                        }
-
-                        transcribeJobs.add(transcribeJob)
-
-                        transcribeJob.start() // start transcribing this segment right now
-                    } else {
-                        sileroVadRepository.detect(buffer)?.forEach {
-                            when (it.key) {
-                                "start" -> {
-                                    isSpeaking = true
-                                    listener?.beginningOfSpeech()
-
-                                    if (transcriptions[transcriptionIndex] == null) {
-                                        transcriptions[transcriptionIndex] =
-                                            Transcription(start = it.value, end = null, text = null)
-                                    } else {
-                                        transcriptions[transcriptionIndex]!!.start =
-                                            it.value
-                                    }
-                                }
-
-                                "end" -> {
-                                    val transcription = transcriptions[transcriptionIndex]!!
-
-                                    transcriptionIndex += 1
-                                    sileroVadRepository.reset()
-
-                                    if (transcription.end == null) {
-                                        isSpeaking = false
-                                        listener?.endOfSpeech()
-
-                                        transcription.end = it.value
-
-                                        val transcribeJob = transcribeScope.launch {
-                                            val timeBeforeTranscription = currentTimeMillis()
-
-                                            transcription.text =
-                                                whisperRepository.transcribeAudio(
-                                                    transcription.audioData.slice(
-                                                        ((transcription.start!!.toInt() - speechStartPadMs).coerceAtLeast(
-                                                            0
-                                                        ))..((transcription.end!!.toInt()).coerceAtMost(transcription.audioData.size - 1))
-                                                    )
-                                                        .toShortArray(),
-                                                )
-
-                                            totalTranscriptionTime += currentTimeMillis() - timeBeforeTranscription
-
-                                            for (job in transcribeJobs.iterator().withIndex()) {
-                                                if (job.index < transcriptionIndex - 1) {
-                                                    job.value.join()
-                                                }
-                                            }
-
-                                            transcription.audioData.clear()
-
-                                            if (isPartialResults == true) {
-                                                val bundle = Bundle().apply {
-                                                    putStringArrayList(
-                                                        SpeechRecognizer.RESULTS_RECOGNITION,
-                                                        arrayListOf(
-                                                            transcription.text!!
-                                                        )
-                                                    )
-                                                }
-
-                                                if (!isActive) {
-                                                    return@launch
-                                                }
-
-                                                listener?.partialResults(bundle)
-                                            }
-                                        }
-
-                                        transcribeJobs.add(transcribeJob)
-
-                                        transcribeJob.start() // start transcribing this segment right now
-
-                                        if (autoStopRecognition) {
-                                            isRecording.set(false)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if (stopListening) {
-                    break
-                }
-            }
-
-            audioRecord.stop()
-            audioRecord.release()
-
-            sileroVadRepository.reset()
-
-            if (!isActive) {
-                return@recordAndTranscribe
-            }
-
-            runBlocking {
-                transcribeJobs.forEach {
-                    if (!isActive) {
-                        return@forEach
-                    }
-                    it.join()
-                }
-            }
-
-            if (!isActive) {
-                return@recordAndTranscribe
-            }
-
-            val transcription = transcriptions.toSortedMap().values.joinToString { it.text ?: "" }
-
-            val bundle = Bundle().apply {
-                putStringArrayList(
-                    SpeechRecognizer.RESULTS_RECOGNITION,
-                    arrayListOf(
-                        transcription
-                    )
-                )
-            }
-
-
-            try {
-                listener?.results(bundle)
-            } catch (e: RemoteException) {
-                throw RuntimeException(e)
-            }
-        }
-    }
-
-    override fun onCancel(listener: Callback?) {
-        recordAndTranscribeJob?.cancel()
-        transcribeJobs.forEach {
-            it.cancel()
-        }
-        sileroVadRepository.reset()
+        session.start()
     }
 
     override fun onStopListening(listener: Callback?) {
-        stopListening = true
+        val session = activeSession
+        if (session == null) {
+            Log.w(TAG, "onStopListening without an active session, ignoring")
+            return
+        }
+        session.requestStop()
+    }
+
+    override fun onCancel(listener: Callback?) {
+        val session = synchronized(sessionLock) {
+            activeSession?.also { activeSession = null }
+        }
+        session?.cancel()
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        recordAndTranscribeJob?.cancel()
-        transcribeJobs.forEach {
-            it.cancel()
+        val session = synchronized(sessionLock) {
+            activeSession?.also { activeSession = null }
         }
-        runBlocking {
-            whisperRepository.release()
-            sileroVadRepository.release()
+        session?.cancel()
+        // Freeing a large model can take a moment; do it off the main thread.
+        cleanupScope.launch {
+            runCatching { whisperRepository.release() }
+        }
+    }
+
+    private fun safeListener(block: () -> Unit) {
+        try {
+            block()
+        } catch (e: Exception) {
+            Log.w(TAG, "Recognition listener callback failed", e)
+        }
+    }
+
+    private class Segment(
+        val audioData: MutableList<Short> = mutableListOf(),
+    ) {
+        @Volatile var startSample: Long? = null
+        @Volatile var endSample: Long? = null
+        @Volatile var text: String? = null
+    }
+
+    private inner class RecognitionSession(
+        private val listener: RecognitionService.Callback?,
+        private val settings: RecognizerSettings,
+        private val autoStop: Boolean,
+        private val silenceMs: Int,
+        private val partialResultsEnabled: Boolean,
+    ) {
+        private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val stopRequested = AtomicBoolean(false)
+        private val cancelRequested = AtomicBoolean(false)
+        private val errorDelivered = AtomicBoolean(false)
+        private val failure = AtomicBoolean(false)
+        private val autoStopped = AtomicBoolean(false)
+        private val isSpeaking = AtomicBoolean(false)
+
+        @Volatile
+        private var audioRecord: AudioRecord? = null
+
+        private val stateLock = Any()
+        private val segments = HashMap<Int, Segment>()
+        private var currentIndex = 0
+
+        private val jobsLock = Any()
+        private val transcribeJobs = mutableListOf<Job>()
+
+        private val sileroVadRepository = SileroVadRepository(
+            SileroVadLocalDataSource(
+                object : SileroVadApi {
+                    override fun getSileroVadDetector(): SileroVadDetector {
+                        val modelBytes = assets.open(VAD_ASSET_PATH).use { it.readBytes() }
+                        return SileroVadDetector(
+                            modelBytes = modelBytes,
+                            startThreshold = VAD_START_THRESHOLD,
+                            endThreshold = VAD_END_THRESHOLD,
+                            samplingRate = SAMPLE_RATE,
+                            minSilenceDurationMs = silenceMs,
+                            speechPadMs = 0,
+                        )
+                    }
+                },
+                Dispatchers.IO,
+            )
+        )
+
+        fun start() {
+            scope.launch { run() }
+        }
+
+        /** Called from `onStopListening`: finish the utterance and deliver final results. */
+        fun requestStop() {
+            stopRequested.set(true)
+        }
+
+        /** Called from `onCancel` / `onDestroy`: drop everything without callbacks. */
+        fun cancel() {
+            cancelRequested.set(true)
+            stopRequested.set(true)
+            scope.cancel()
+            releaseAudioRecord()
+            runCatching { sileroVadRepository.reset() }
+            finishSession()
+        }
+
+        private fun finishSession() {
+            synchronized(sessionLock) {
+                if (activeSession === this) activeSession = null
+            }
+        }
+
+        private suspend fun run() {
+            try {
+                if (cancelRequested.get()) return
+
+                val modelFile = WhisperModelStore(this@MainRecognitionService).resolveActiveModelFile()
+                if (modelFile == null) {
+                    Log.e(TAG, "No Whisper model installed: download one in the app or push a .bin into files/models")
+                    deliverError(SpeechRecognizer.ERROR_CLIENT)
+                    return
+                }
+                val modelPath = modelFile.absolutePath
+                Log.i(
+                    TAG,
+                    "Starting recognition: model=${modelFile.name}, language=${settings.language}, " +
+                        "threads=${settings.threads}, autoStop=$autoStop, silenceMs=$silenceMs, " +
+                        "partial=$partialResultsEnabled"
+                )
+
+                // Warm up the model while the first audio is being captured.
+                scope.launch {
+                    try {
+                        whisperRepository.ensureLoaded(modelPath)
+                        Log.i(TAG, "Whisper model loaded: ${modelFile.name}")
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "Failed to load Whisper model ${modelFile.name}", t)
+                    }
+                }
+
+                val record = createAudioRecord()
+                audioRecord = record
+                if (record.state != AudioRecord.STATE_INITIALIZED) {
+                    Log.e(TAG, "AudioRecord is not initialized (state=${record.state})")
+                    deliverError(SpeechRecognizer.ERROR_AUDIO)
+                    return
+                }
+                try {
+                    record.startRecording()
+                } catch (e: IllegalStateException) {
+                    Log.e(TAG, "Could not start audio recording", e)
+                    deliverError(SpeechRecognizer.ERROR_AUDIO)
+                    return
+                }
+                if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    Log.e(TAG, "AudioRecord did not enter recording state")
+                    deliverError(SpeechRecognizer.ERROR_AUDIO)
+                    return
+                }
+
+                safeListener { listener?.readyForSpeech(Bundle()) }
+
+                recordAudio(record, modelPath)
+
+                if (cancelRequested.get() || failure.get()) return
+
+                if (!autoStopped.get()) {
+                    // Manual stop (onStopListening): transcribe whatever is still pending.
+                    finishPendingSegmentOnManualStop(modelPath)
+                }
+
+                joinTranscriptions()
+
+                if (cancelRequested.get() || failure.get()) return
+
+                val finalText = buildTranscript()
+                Log.i(TAG, "Final result: ${finalText.length} chars")
+                safeListener { listener?.results(resultBundle(finalText)) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Log.e(TAG, "Recognition failed", t)
+                deliverError(SpeechRecognizer.ERROR_AUDIO)
+            } finally {
+                releaseAudioRecord()
+                runCatching { sileroVadRepository.release() }
+                finishSession()
+            }
+        }
+
+        private fun createAudioRecord(): AudioRecord {
+            val encoding = AudioFormat.ENCODING_PCM_16BIT
+            val minBufferSize = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, encoding
+            ).let { if (it > 0) it else SAMPLE_RATE * 2 }
+
+            val audioFormat = AudioFormat.Builder()
+                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                .setSampleRate(SAMPLE_RATE)
+                .setEncoding(encoding)
+                .build()
+
+            val attributionContext = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                try {
+                    this@MainRecognitionService.createContext(
+                        ContextParams.Builder()
+                            .setNextAttributionSource(listener?.callingAttributionSource)
+                            .build()
+                    )
+                } catch (e: Exception) {
+                    Log.w(TAG, "Could not create attribution context", e)
+                    null
+                }
+            } else {
+                null
+            }
+
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && attributionContext != null) {
+                AudioRecord.Builder()
+                    .setContext(attributionContext)
+                    .setAudioFormat(audioFormat)
+                    .setBufferSizeInBytes(minBufferSize)
+                    .build()
+            } else {
+                AudioRecord.Builder()
+                    .setAudioFormat(audioFormat)
+                    .setBufferSizeInBytes(minBufferSize)
+                    .build()
+            }
+        }
+
+        private suspend fun recordAudio(record: AudioRecord, modelPath: String) {
+            val bufferSize = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+            ).let { if (it > 0) it else SAMPLE_RATE / 10 }
+
+            var stopping = false
+            while (!stopping && scope.isActive && !stopRequested.get() && !cancelRequested.get()) {
+                val buffer = ShortArray(bufferSize)
+                val count = record.read(buffer, 0, bufferSize)
+                if (count < 0) {
+                    if (stopRequested.get() || cancelRequested.get()) break
+                    Log.w(TAG, "AudioRecord.read returned $count")
+                    if (count == AudioRecord.ERROR_INVALID_OPERATION || count == AudioRecord.ERROR_DEAD_OBJECT) break
+                    continue
+                }
+                if (count == 0) continue
+
+                // 1) Level meter for the client (rmsdB scale used by SpeechRecognizer).
+                val rmsDb = AudioLevel.rmsDb(buffer, count)
+                safeListener { listener?.rmsChanged(rmsDb) }
+
+                // 2) Append to the segment currently being recorded.
+                synchronized(stateLock) {
+                    val audio = segments.getOrPut(currentIndex) { Segment() }.audioData
+                    for (i in 0 until count) audio.add(buffer[i])
+                }
+
+                // 3) Voice activity detection (sequential per chunk).
+                val chunk = buffer.copyOf(count)
+                val events = detectSpeech(chunk)
+                for ((event, value) in events) {
+                    when (event) {
+                        "start" -> {
+                            isSpeaking.set(true)
+                            synchronized(stateLock) {
+                                segments.getOrPut(currentIndex) { Segment() }.startSample = value.toLong()
+                            }
+                            safeListener { listener?.beginningOfSpeech() }
+                        }
+
+                        "end" -> {
+                            val index = currentIndex
+                            val segment = synchronized(stateLock) {
+                                segments.getOrPut(index) { Segment() }.also { it.endSample = value.toLong() }
+                            }
+                            isSpeaking.set(false)
+                            safeListener { listener?.endOfSpeech() }
+                            currentIndex = index + 1
+                            runCatching { sileroVadRepository.reset() }
+                            launchTranscription(segment, index, modelPath)
+                            if (autoStop) {
+                                autoStopped.set(true)
+                                stopping = true
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Manual stop while speech was ongoing: report end of speech before final results.
+            if (stopRequested.get() && !autoStopped.get() && !cancelRequested.get()) {
+                isSpeaking.set(false)
+                safeListener { listener?.endOfSpeech() }
+            }
+        }
+
+        private suspend fun detectSpeech(chunk: ShortArray): Map<String, Double> {
+            return try {
+                sileroVadRepository.detect(chunk) ?: emptyMap()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Log.e(TAG, "VAD failed", t)
+                emptyMap()
+            }
+        }
+
+        private fun finishPendingSegmentOnManualStop(modelPath: String) {
+            val index = currentIndex
+            var segmentToTranscribe: Segment? = null
+            synchronized(stateLock) {
+                val pending = segments[index]
+                if (pending != null) {
+                    val hasAudio = pending.audioData.isNotEmpty() && pending.endSample == null
+                    // If VAD never fired, transcribe the whole buffer so short/quiet speech isn't lost.
+                    // If VAD fired earlier and speech is not active now, the pending chunk is trailing
+                    // silence and can be skipped.
+                    if (hasAudio && (index == 0 || isSpeaking.get())) {
+                        if (pending.startSample == null) pending.startSample = 0L
+                        pending.endSample = pending.audioData.size.toLong() - 1L
+                        segmentToTranscribe = pending
+                    }
+                }
+            }
+            val segment = segmentToTranscribe ?: return
+            launchTranscription(segment, index, modelPath)
+        }
+
+        private fun launchTranscription(segment: Segment, index: Int, modelPath: String) {
+            val job = scope.launch {
+                try {
+                    val samples: ShortArray = synchronized(stateLock) {
+                        val size = segment.audioData.size
+                        if (size == 0) {
+                            ShortArray(0)
+                        } else {
+                            val endSample = (segment.endSample ?: (size - 1).toLong())
+                                .coerceAtMost((size - 1).toLong())
+                            val startSample = (segment.startSample ?: 0L).coerceAtLeast(0L)
+                            val paddedStart = (startSample - SPEECH_START_PAD_SAMPLES).coerceAtLeast(0L)
+                            if (endSample < paddedStart) {
+                                ShortArray(0)
+                            } else {
+                                val from = paddedStart.toInt()
+                                val to = endSample.toInt()
+                                ShortArray(to - from + 1) { i -> segment.audioData[from + i] }
+                            }
+                        }
+                    }
+                    if (samples.isEmpty()) {
+                        Log.w(TAG, "Segment $index has no audio to transcribe")
+                        return@launch
+                    }
+
+                    val audioMs = samples.size * 1000L / SAMPLE_RATE
+                    val startedAt = SystemClock.elapsedRealtime()
+                    val text = whisperRepository.transcribeAudio(
+                        data = samples,
+                        modelPath = modelPath,
+                        language = settings.language,
+                        initialPrompt = settings.initialPrompt.takeIf { it.isNotBlank() },
+                        threads = settings.threads,
+                    )
+                    val tookMs = SystemClock.elapsedRealtime() - startedAt
+                    segment.text = text
+                    synchronized(stateLock) { segment.audioData.clear() }
+
+                    Log.i(
+                        TAG,
+                        "Segment $index: audio=${audioMs}ms, transcribe=${tookMs}ms, " +
+                            "rtf=${"%.2f".format(tookMs.toFloat() / audioMs.coerceAtLeast(1))}, " +
+                            "language=${settings.language}, chars=${text.length}, text=\"${text.take(160)}\""
+                    )
+
+                    if (partialResultsEnabled && text.isNotEmpty() && !cancelRequested.get()) {
+                        val partial = buildTranscript()
+                        if (partial.isNotEmpty()) {
+                            safeListener { listener?.partialResults(resultBundle(partial)) }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Transcription of segment $index failed", t)
+                    failure.set(true)
+                    deliverError(SpeechRecognizer.ERROR_CLIENT)
+                    stopRequested.set(true)
+                }
+            }
+            synchronized(jobsLock) { transcribeJobs.add(job) }
+        }
+
+        private suspend fun joinTranscriptions() {
+            val jobs = synchronized(jobsLock) { transcribeJobs.toList() }
+            jobs.joinAll()
+        }
+
+        /** Accumulated transcript of all completed leading segments in order. */
+        private fun buildTranscript(): String = synchronized(stateLock) {
+            val parts = mutableListOf<String>()
+            var index = 0
+            while (true) {
+                val segment = segments[index] ?: break
+                val text = segment.text ?: break
+                if (text.isNotBlank()) parts.add(text)
+                index++
+            }
+            TranscriptPostProcessor.joinSegments(parts)
+        }
+
+        private fun resultBundle(text: String): Bundle = Bundle().apply {
+            putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf(text))
+        }
+
+        private fun deliverError(code: Int) {
+            if (cancelRequested.get()) return
+            if (!errorDelivered.compareAndSet(false, true)) return
+            Log.w(TAG, "Delivering recognition error $code")
+            safeListener { listener?.error(code) }
+        }
+
+        private fun releaseAudioRecord() {
+            val record = audioRecord ?: return
+            audioRecord = null
+            runCatching {
+                if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) record.stop()
+            }
+            runCatching { record.release() }
         }
     }
 }

@@ -127,7 +127,11 @@ static struct whisper_context *whisper_init_from_asset(
             .close = &asset_close
     };
 
-    return whisper_init_with_params(&loader, whisper_context_default_params());
+    struct whisper_context_params cparams = whisper_context_default_params();
+    // Android builds are CPU-only (ggml-cpu); don't try to initialise a GPU backend.
+    cparams.use_gpu = false;
+
+    return whisper_init_with_params(&loader, cparams);
 }
 
 JNIEXPORT jlong JNICALL
@@ -147,7 +151,12 @@ Java_com_whispercpp_whisper_WhisperLib_00024Companion_initContext(
     UNUSED(thiz);
     struct whisper_context *context = NULL;
     const char *model_path_chars = (*env)->GetStringUTFChars(env, model_path_str, NULL);
-    context = whisper_init_from_file_with_params(model_path_chars, whisper_context_default_params());
+
+    struct whisper_context_params cparams = whisper_context_default_params();
+    // Android builds are CPU-only (ggml-cpu); don't try to initialise a GPU backend.
+    cparams.use_gpu = false;
+
+    context = whisper_init_from_file_with_params(model_path_chars, cparams);
     (*env)->ReleaseStringUTFChars(env, model_path_str, model_path_chars);
     return (jlong) context;
 }
@@ -163,11 +172,21 @@ Java_com_whispercpp_whisper_WhisperLib_00024Companion_freeContext(
 
 JNIEXPORT void JNICALL
 Java_com_whispercpp_whisper_WhisperLib_00024Companion_fullTranscribe(
-        JNIEnv *env, jobject thiz, jlong context_ptr, jint num_threads, jfloatArray audio_data, jint audio_ctx) {
+        JNIEnv *env, jobject thiz, jlong context_ptr, jint num_threads, jfloatArray audio_data, jint audio_ctx,
+        jstring language_str, jstring initial_prompt_str) {
     UNUSED(thiz);
     struct whisper_context *context = (struct whisper_context *) context_ptr;
     jfloat *audio_data_arr = (*env)->GetFloatArrayElements(env, audio_data, NULL);
     const jsize audio_data_length = (*env)->GetArrayLength(env, audio_data);
+
+    const char *language_chars = NULL;
+    if (language_str != NULL) {
+        language_chars = (*env)->GetStringUTFChars(env, language_str, NULL);
+    }
+    const char *initial_prompt_chars = NULL;
+    if (initial_prompt_str != NULL) {
+        initial_prompt_chars = (*env)->GetStringUTFChars(env, initial_prompt_str, NULL);
+    }
 
     struct whisper_full_params params = whisper_full_default_params(WHISPER_SAMPLING_BEAM_SEARCH);
     params.print_realtime = false;
@@ -175,23 +194,49 @@ Java_com_whispercpp_whisper_WhisperLib_00024Companion_fullTranscribe(
     params.print_timestamps = false;
     params.print_special = false;
     params.translate = false;
-    params.language = "en";
-    params.n_threads = num_threads;
+    // The language comes from the app settings. An empty value or "auto" makes
+    // whisper.cpp auto-detect the spoken language instead of forcing English.
+    params.language = (language_chars != NULL && language_chars[0] != '\0') ? language_chars : "auto";
+    params.detect_language = false;
+    params.n_threads = num_threads > 0 ? num_threads : 4;
     params.offset_ms = 0;
     params.no_context = true;
     params.single_segment = false;
     params.audio_ctx = audio_ctx;
     params.suppress_nst = true;
+    params.suppress_blank = true;
+    if (initial_prompt_chars != NULL && initial_prompt_chars[0] != '\0') {
+        // Domain hint (e.g. Russian technical terms / anglicisms) for the decoder.
+        params.initial_prompt = initial_prompt_chars;
+    }
 
     whisper_reset_timings(context);
 
-    LOGI("About to run whisper_full");
+    LOGI("About to run whisper_full (language=%s, threads=%d, audio_ctx=%d, prompt=%s)",
+         params.language, params.n_threads, params.audio_ctx,
+         params.initial_prompt != NULL ? "yes" : "no");
     if (whisper_full(context, params, audio_data_arr, audio_data_length) != 0) {
         LOGI("Failed to run the model");
     } else {
         whisper_print_timings(context);
     }
     (*env)->ReleaseFloatArrayElements(env, audio_data, audio_data_arr, JNI_ABORT);
+    if (language_chars != NULL) {
+        (*env)->ReleaseStringUTFChars(env, language_str, language_chars);
+    }
+    if (initial_prompt_chars != NULL) {
+        (*env)->ReleaseStringUTFChars(env, initial_prompt_str, initial_prompt_chars);
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_whispercpp_whisper_WhisperLib_00024Companion_getTranscribedLanguage(
+        JNIEnv *env, jobject thiz, jlong context_ptr) {
+    UNUSED(thiz);
+    struct whisper_context *context = (struct whisper_context *) context_ptr;
+    const int lang_id = whisper_full_lang_id(context);
+    const char *lang = lang_id >= 0 ? whisper_lang_str(lang_id) : NULL;
+    return (*env)->NewStringUTF(env, lang != NULL ? lang : "");
 }
 
 JNIEXPORT jint JNICALL

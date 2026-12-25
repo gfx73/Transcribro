@@ -58,7 +58,9 @@ import dev.soupslurpr.transcribro.ui.action_recognize_speech.ActionRecognizeSpee
 import dev.soupslurpr.transcribro.ui.donate.DonateStartScreen
 import dev.soupslurpr.transcribro.ui.settings.CreditsScreen
 import dev.soupslurpr.transcribro.ui.settings.LicenseScreen
+import dev.soupslurpr.transcribro.ui.settings.ModelsScreen
 import dev.soupslurpr.transcribro.ui.settings.PrivacyPolicyScreen
+import dev.soupslurpr.transcribro.ui.settings.RecognizerSettingsScreen
 import dev.soupslurpr.transcribro.ui.settings.SettingsStartScreen
 import dev.soupslurpr.transcribro.ui.start.StartScreen
 import kotlinx.coroutines.launch
@@ -75,6 +77,8 @@ enum class TranscribroAppScreens(@StringRes val title: Int) {
     SettingsCredits(title = R.string.credits),
     Donate(title = R.string.donate),
     DonateStart(title = R.string.donate),
+    SettingsModels(title = R.string.models),
+    SettingsRecognizer(title = R.string.speech_recognition),
 }
 
 val navBarScreens = listOf(
@@ -259,6 +263,12 @@ fun TranscribroApp(
                     route = TranscribroAppScreens.SettingsStart
                 ) {
                     SettingsStartScreen(
+                        onClickModels = {
+                            navController.navigate(TranscribroAppScreens.SettingsModels.name)
+                        },
+                        onClickRecognizerSettings = {
+                            navController.navigate(TranscribroAppScreens.SettingsRecognizer.name)
+                        },
                         onClickLicense = {
                             navController.navigate(TranscribroAppScreens.SettingsLicense.name)
                         },
@@ -269,6 +279,16 @@ fun TranscribroApp(
                             navController.navigate(TranscribroAppScreens.SettingsCredits.name)
                         }
                     )
+                }
+                composableWithDefaultSlideTransitions(
+                    route = TranscribroAppScreens.SettingsModels
+                ) {
+                    ModelsScreen()
+                }
+                composableWithDefaultSlideTransitions(
+                    route = TranscribroAppScreens.SettingsRecognizer
+                ) {
+                    RecognizerSettingsScreen()
                 }
                 composableWithDefaultSlideTransitions(
                     route = TranscribroAppScreens.SettingsLicense

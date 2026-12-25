@@ -8,13 +8,14 @@ class WhisperLocalDataSource(
     private val whisperApi: WhisperApi,
     private val ioDispatcher: CoroutineDispatcher,
 ) {
-    suspend fun getWhisperContext(): WhisperContext {
+    suspend fun getWhisperContext(modelPath: String): WhisperContext {
         return withContext(ioDispatcher) {
-            whisperApi.getWhisperContext()
+            whisperApi.getWhisperContext(modelPath)
         }
     }
 }
 
 interface WhisperApi {
-    fun getWhisperContext(): WhisperContext
+    /** Loads a Whisper ggml model from an absolute file path (models live in app storage, not in the APK). */
+    fun getWhisperContext(modelPath: String): WhisperContext
 }
