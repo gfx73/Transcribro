@@ -32,8 +32,8 @@ data class ModelVerification(val ok: Boolean, val message: String)
 /**
  * Model storage layout (no models are bundled into the APK):
  *
- *  - internal: `/data/data/<package>/files/models/*.bin` (downloaded / imported in the app)
- *  - external: `/sdcard/Android/data/<package>/files/models/*.bin` (easy `adb push` target)
+ *  - internal: `/data/data/<package>/files/models/<name>.bin` (downloaded / imported in the app)
+ *  - external: `/sdcard/Android/data/<package>/files/models/<name>.bin` (easy `adb push` target)
  *  - `models/active.txt` in either directory contains the file name of the active model.
  *
  * If `active.txt` is absent or points to a missing file, the best installed model is

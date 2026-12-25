@@ -7,7 +7,7 @@ import kotlinx.coroutines.sync.withLock
 
 /**
  * Owns the currently loaded Whisper context. The model file is read from app storage
- * (`filesDir/models/*.bin` or the app's external files dir) and reloaded when the
+ * (`filesDir/models/<name>.bin` or the app's external files dir) and reloaded when the
  * active model changes, so switching models does not require a new APK.
  */
 class WhisperRepository(
